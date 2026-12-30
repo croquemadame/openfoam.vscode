@@ -1,0 +1,8 @@
+node_modules/**
+src/**
+build/**
+tests/**
+*.vsix
+tsconfig.json
+package-lock.json
+.gitignore

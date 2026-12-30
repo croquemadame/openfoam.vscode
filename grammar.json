@@ -1,0 +1,4 @@
+{
+  "scopeName": "source.openfoam-fragment",
+  "patterns": [{ "include": "source.cpp" }]
+}

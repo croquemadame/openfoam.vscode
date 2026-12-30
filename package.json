@@ -1,0 +1,125 @@
+{
+  "name": "openfoam-vscode",
+  "displayName": "OpenFOAM C++ Context",
+  "description": "Navigate solver fragments and inline headers using a dedicated clangd.",
+  "version": "0.2.0",
+  "publisher": "croquemadame",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "openfoam.start",
+        "category": "OpenFOAM",
+        "title": "Start Analysis"
+      },
+      {
+        "command": "openfoam.stop",
+        "category": "OpenFOAM",
+        "title": "Stop Analysis"
+      },
+      {
+        "command": "openfoam.refresh",
+        "category": "OpenFOAM",
+        "title": "Refresh Analysis"
+      },
+      {
+        "command": "openfoam.status",
+        "category": "OpenFOAM",
+        "title": "Show Analysis Status"
+      },
+      {
+        "command": "openfoam.solver",
+        "category": "OpenFOAM",
+        "title": "Go to Active Solver"
+      },
+      {
+        "command": "openfoam.definition",
+        "category": "OpenFOAM",
+        "title": "Go to Contextual Definition"
+      }
+    ],
+    "languages": [
+      {
+        "id": "openfoam-fragment",
+        "aliases": [
+          "OpenFOAM C++ Fragment"
+        ],
+        "configuration": "./language.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "openfoam-fragment",
+        "scopeName": "source.openfoam-fragment",
+        "path": "./grammar.json"
+      }
+    ],
+    "configuration": {
+      "title": "OpenFOAM",
+      "properties": {
+        "openfoam.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect solver entry points and inline library headers."
+        },
+        "openfoam.isolateHeaders": {
+          "type": "boolean",
+          "default": false,
+          "description": "Switch mapped fragments to a dedicated language mode after analysis. Standard C++ providers including completion may become unavailable."
+        },
+        "openfoam.sourceDir": {
+          "type": "string",
+          "default": "",
+          "description": "Absolute OpenFOAM src directory in the workspace host."
+        },
+        "openfoam.clangdPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Executable on the workspace host. Defaults to clangd.path or clangd."
+        },
+        "openfoam.fragmentDirs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Absolute directories containing shared executable fragments."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc && esbuild src/extension.ts --bundle --platform=node --external:vscode --outfile=dist/extension.js --legal-comments=linked",
+    "test": "npm run build && node tests/discover.cjs && node tests/check.cjs",
+    "package": "npm run build && vsce package --no-dependencies --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.43",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^3.6.0",
+    "esbuild": "^0.28.2",
+    "prettier": "^3.10.3",
+    "typescript": "^5.8.3",
+    "vscode-jsonrpc": "^8.2.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/croquemadame/openfoam.vscode.git"
+  }
+}
