@@ -92,6 +92,12 @@ const solver = doc("miniFoam.C"),
   p = doc("pEqn.H"),
   h = doc("src/TimeStateI.H");
 const mock = {
+  TabInputText: class {
+    constructor(uri) {
+      this.uri = uri;
+    }
+  },
+  extensions: { getExtension: () => ({ isActive: !!mock.llvmActive }) },
   Uri,
   Position,
   Range: class {
@@ -105,7 +111,8 @@ const mock = {
     }
   },
   Diagnostic: class {
-    constructor(range, message) {
+    constructor(range, message, severity) {
+      this.severity = severity;
       Object.assign(this, { range, message });
     }
   },
@@ -133,6 +140,7 @@ const mock = {
         })[key] ?? fallback,
     }),
     onDidChangeTextDocument: (f) => (change = f),
+    onDidOpenTextDocument: (f) => (mock.opened = f),
     onDidCloseTextDocument: () => {},
     onDidChangeConfiguration: () => {},
   },
@@ -162,7 +170,7 @@ const ext = require("../dist/extension.js");
 Module._load = load;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function wait(test) {
-  for (let i = 0; i < 240; i++) {
+  for (let i = 0; i < 600; i++) {
     if (errors.length) throw Error(errors[0]);
     if (test()) return;
     await sleep(50);
@@ -171,8 +179,12 @@ async function wait(test) {
 }
 const pos = new Position(1, 25);
 async function run() {
+  mock.window.activeTextEditor = { document: p };
   ext.activate({ subscriptions: [] });
   await wait(() => p.languageId === "openfoam-fragment");
+  console.log("PASS activation on header with solver already open");
+  mock.window.activeTextEditor = { document: solver };
+  focus(mock.window.activeTextEditor);
   assert.equal(ds.get(p.uri.fsPath).length, 0);
   let hit = (await providers.def(p, pos))[0];
   assert.equal(hit.uri.fsPath, u.uri.fsPath);
@@ -222,8 +234,89 @@ async function run() {
   await wait(() => ds.has(p.uri.fsPath));
   assert.equal(p.languageId, "cpp");
   assert.equal((await providers.def(p, pos))[0].start.line, 3);
-  console.log("PASS default C++ mode");
+  console.log("PASS isolation opt-out");
   await commands.stop();
+  // Simulate the LLVM extension handling ordinary C++ while our extension
+  // handles the real OpenFOAM fragments through their lnInclude aliases.
+  if (process.env.RUN_FOAM === "1") {
+    const src = process.env.FOAM_SRC;
+    const root = path.join(
+      process.env.FOAM_SOLVERS,
+      "incompressible/pimpleFoam/pimpleFoam.C",
+    );
+    const loadDoc = (p) => doc(path.relative(dir, p));
+    const entry = loadDoc(root);
+    mock.llvmActive = true;
+    mock.workspace.getConfiguration = () => ({
+      get: (key, fallback) =>
+        ({
+          sourceDir: src,
+          clangdPath: process.env.CLANGD,
+          arguments: ["--query-driver=/usr/bin/g++*"],
+        })[key] ?? fallback,
+    });
+    mock.window.activeTextEditor = { document: entry };
+    commands.start();
+    for (let i = 0; i < 5; i++) {
+      await sleep(75);
+      commands.start();
+    }
+    const physical = real(path.join(src, "OpenFOAM/lnInclude/postProcess.H"));
+    await wait(() => ds.has(physical));
+    assert.equal(ds.get(physical).filter((d) => d.severity === 0).length, 0);
+    console.log("PASS six identical starts before first diagnostic response");
+    assert.equal(entry.languageId, "cpp");
+    assert.equal(await providers.def(entry, new Position(96, 17)), undefined);
+    assert.equal(await providers.hover(entry, new Position(96, 17)), undefined);
+    const post = loadDoc(path.join(src, "OpenFOAM/lnInclude/postProcess.H"));
+    mock.opened(post);
+    focus({ document: post });
+    await wait(() => post.languageId === "openfoam-fragment");
+    const pos = new Position(66, 8);
+    assert.match((await providers.hover(post, pos)).contents.value, /argList/);
+    assert.match((await providers.def(post, pos))[0].uri.fsPath, /argList.H$/);
+    edit(
+      post,
+      post.text.replace(
+        "Foam::argList::addBoolOption",
+        "Foam::DeliberateError::addBoolOption",
+      ),
+    );
+    await wait(() =>
+      ds
+        .get(post.uri.fsPath)
+        ?.some(
+          (d) =>
+            d.message.includes("DeliberateError") && d.range.start.line === 66,
+        ),
+    );
+    edit(post, read(physical));
+    await wait(() => ds.get(post.uri.fsPath)?.length === 0);
+    await commands.stop();
+    assert.equal(post.languageId, "cpp");
+    docs.splice(0, docs.length, post);
+    mock.window.activeTextEditor = { document: post };
+    // Simulate a restored inactive solver tab without a loaded text document.
+    mock.window.tabGroups = {
+      all: [{ tabs: [{ input: new mock.TabInputText(entry.uri) }] }],
+    };
+    mock.languages.getDiagnostics = (u) => ds.get(u.fsPath) || [];
+    mock.window.createOutputChannel = () => ({
+      appendLine: console.log,
+      show: () => {},
+    });
+    ext.activate({ subscriptions: [] });
+    await wait(() => post.languageId === "openfoam-fragment");
+    await commands.status();
+    assert.equal(ds.get(post.uri.fsPath).length, 0);
+    await commands.stop();
+    console.log(
+      "PASS postProcess.H restored first with inactive pimpleFoam tab",
+    );
+    console.log(
+      "PASS bundled VSIX code with pimpleFoam, native delegation, late symlink open, real diagnostic, undo, restoration",
+    );
+  }
 }
 run()
   .catch((e) => {

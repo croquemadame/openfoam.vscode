@@ -12,10 +12,11 @@ export function server(
   publish: (p: any) => void,
   log: (s: string) => void,
   failed: (s: string) => void,
+  flags: string[] = [],
 ) {
   const child = spawn(
     binary,
-    ["--background-index=false", "--log=error", "-j=2"],
+    ["--background-index=false", "--log=error", "-j=2", ...flags],
     { cwd: dirname(root), stdio: "pipe" },
   );
   let stopped = false;
@@ -56,6 +57,7 @@ export function server(
       if (open.has(uri))
         await rpc.sendNotification("textDocument/didChange", {
           textDocument: { uri, version },
+          wantDiagnostics: true,
           contentChanges: [{ text }],
         });
       else {

@@ -71,6 +71,7 @@ export function assemble(
   dirs: string[],
   inline?: string,
   extra: string[] = [],
+  src = "",
 ) {
   const origins: Origin[] = [],
     lines: string[] = [],
@@ -83,7 +84,8 @@ export function assemble(
     block = false;
   // Keep offsets in the original lines. Only scan uncommented directives.
   function visit(file: string, level: number) {
-    const map: number[] = [];
+    const map: number[] = [],
+      disabled: boolean[] = [];
     reverse.set(file, map);
     const input = read(file).split(/\r?\n/);
     for (let i = 0; i < input.length; i++) {
@@ -101,14 +103,25 @@ export function assemble(
           return s.startsWith("/") ? " " : s;
         },
       );
-      const name = line.match(include)?.[1];
+      if (/^\s*#\s*if\b/.test(line) && /^\s*#\s*if\s+0\s*$/.test(line))
+        disabled.push(true);
+      else if (/^\s*#\s*if(?:def|ndef)?\b/.test(line)) disabled.push(false);
+      else if (/^\s*#\s*endif\b/.test(line)) disabled.pop();
+      else if (disabled.length && /^\s*#\s*(?:else|elif)\b/.test(line))
+        disabled[disabled.length - 1] = false;
+      const name = disabled.includes(true)
+        ? undefined
+        : line.match(include)?.[1];
       let target: string | undefined;
       if (name && level < 10) {
         if (inline) {
           if (!level && name === path.basename(inline)) target = inline;
         } else if (depth > 0) {
+          // Only expand local files and shared fragments inside the active
+          // OpenFOAM tree or explicitly configured directories. Keep the
+          // legacy fallback for installations without a discoverable src.
           const common =
-            /^(create\w*|CourantNo|compressibleCourantNo|setDeltaT|setInitialDeltaT|continuityErrs|readTimeControls)\.H$/.test(
+            /^(create\w*|CourantNo|compressibleCourantNo|setDeltaT|setInitialDeltaT|continuityErrs|readTimeControls|postProcess|addCheckCaseOptions|initContinuityErrs)\.H$/.test(
               path.basename(name),
             );
           for (const d of [path.dirname(file), ...dirs]) {
@@ -117,10 +130,22 @@ export function assemble(
               const canonical = real(candidate);
               if (
                 inside(base, canonical) ||
-                common ||
+                (src ? inside(src, canonical) : common) ||
                 extra.some((x) => inside(real(x), canonical))
-              )
-                target = canonical;
+              ) {
+                const head = read(canonical)
+                  .slice(0, 16384)
+                  .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
+                  .trimStart();
+                // Leave conventional library headers to the preprocessor.
+                if (
+                  common ||
+                  !/^#\s*(?:pragma\s+once\b|ifndef\s+(\w+)\s*#\s*define\s+\1\b[^\n]*\n(?!\s*#\s*endif))/.test(
+                    head,
+                  )
+                )
+                  target = canonical;
+              }
               break;
             }
           }
@@ -132,7 +157,7 @@ export function assemble(
       origins.push({ file, line: i });
       lines.push(expand ? "// " + raw : raw);
       if (expand && target) visit(target, level + 1);
-      if (!inline && !level) {
+      if (!inline && !level && !disabled.includes(true)) {
         const code = line.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "");
         if (!started && /\bmain\s*\(/.test(code)) main = true;
         if (main)

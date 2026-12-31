@@ -2,7 +2,7 @@
   "name": "openfoam-vscode",
   "displayName": "OpenFOAM C++ Context",
   "description": "Navigate solver fragments and inline headers using a dedicated clangd.",
-  "version": "0.2.0",
+  "version": "0.3.1",
   "publisher": "croquemadame",
   "license": "MIT",
   "engines": {
@@ -79,7 +79,7 @@
         },
         "openfoam.isolateHeaders": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "description": "Switch mapped fragments to a dedicated language mode after analysis. Standard C++ providers including completion may become unavailable."
         },
         "openfoam.sourceDir": {
@@ -100,6 +100,11 @@
           },
           "default": [],
           "description": "Absolute directories containing shared executable fragments."
+        },
+        "openfoam.suppressUnusedIncludes": {
+          "type": "boolean",
+          "default": true,
+          "description": "Filter unused-includes only from mapped OpenFOAM diagnostics. The LLVM extension controls diagnostics in regular C++ files."
         }
       }
     }

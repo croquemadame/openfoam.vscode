@@ -5,7 +5,14 @@ import * as fs from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Graph, real, assemble, parent, inside, searchPaths } from "./graph";
 import { server } from "./server";
-type View = { graph: Graph; uri: string; version: number; valid: boolean };
+type View = {
+  graph: Graph;
+  uri: string;
+  version: number;
+  valid: boolean;
+  state: string;
+  errors: string[];
+};
 const file = (doc: v.TextDocument) => real(doc.uri.fsPath);
 const cfg = () => v.workspace.getConfiguration("openfoam");
 const read = (p: string) =>
@@ -20,6 +27,19 @@ export function activate(ctx: v.ExtensionContext) {
   const out = v.window.createOutputChannel("OpenFOAM");
   const log = (s: string) => out.appendLine(s);
   const diagnostics = v.languages.createDiagnosticCollection("openfoam");
+  // An lnInclude alias can open after the first diagnostic response.
+  // Move diagnostics to the open URI and clear the previous spelling.
+  const reports = new Map<string, { uri: v.Uri; items: v.Diagnostic[] }>();
+  function report(p: string, items?: v.Diagnostic[]) {
+    const old = reports.get(p),
+      uri = original(p);
+    if (old && (!items || old.uri.toString() !== uri.toString()))
+      diagnostics.delete(old.uri);
+    if (items) {
+      reports.set(p, { uri, items });
+      diagnostics.set(uri, items);
+    } else reports.delete(p);
+  }
   const languages = new Map<string, string>();
   let solver: View | undefined,
     library: View | undefined,
@@ -36,6 +56,7 @@ export function activate(ctx: v.ExtensionContext) {
   function route(view: View, p: string) {
     return view.graph.inline ? view.graph.inline === p : view.graph.root !== p;
   }
+  const modeErrors = new Map<string, string>();
   async function modes() {
     for (const doc of [...v.workspace.textDocuments]) {
       if (doc.uri.scheme !== "file" || doc.isClosed) continue;
@@ -43,15 +64,21 @@ export function activate(ctx: v.ExtensionContext) {
         p = file(doc),
         a = lookup(p);
       const isolate =
-        cfg().get<boolean>("isolateHeaders") && a?.valid && route(a, p);
-      if (isolate && doc.languageId !== "openfoam-fragment") {
-        languages.set(key, doc.languageId);
-        await v.languages.setTextDocumentLanguage(doc, "openfoam-fragment");
-      } else if (!isolate && languages.has(key)) {
-        const prev = languages.get(key)!;
-        languages.delete(key);
-        if (doc.languageId === "openfoam-fragment")
-          await v.languages.setTextDocumentLanguage(doc, prev);
+        cfg().get<boolean>("isolateHeaders", true) && a?.valid && route(a, p);
+      try {
+        if (isolate && doc.languageId !== "openfoam-fragment") {
+          if (!languages.has(key)) languages.set(key, doc.languageId);
+          await v.languages.setTextDocumentLanguage(doc, "openfoam-fragment");
+        } else if (!isolate && languages.has(key)) {
+          const prev = languages.get(key)!;
+          if (doc.languageId === "openfoam-fragment")
+            await v.languages.setTextDocumentLanguage(doc, prev);
+          languages.delete(key);
+        }
+        modeErrors.delete(key);
+      } catch (e) {
+        modeErrors.set(key, String(e));
+        log("Language switch failed for " + p + ": " + String(e));
       }
     }
   }
@@ -63,16 +90,42 @@ export function activate(ctx: v.ExtensionContext) {
     const a = views().find(
       (x) => x.uri === msg.uri && x.version === msg.version,
     );
-    if (!a) return;
+    if (!a) {
+      if (msg.version != null)
+        log("Skipped older clangd response " + msg.version + " for " + msg.uri);
+      return;
+    }
     const g = a.graph,
       byFile = new Map<string, v.Diagnostic[]>();
     for (const p of g.reverse.keys()) if (route(a, p)) byFile.set(p, []);
     a.valid = true;
+    a.errors = [];
     for (const item of msg.diagnostics) {
       const { start, end } = item.range,
         loc = g.origins[start.line],
         last = g.origins[end.line];
       if (!loc) continue;
+      if (item.severity === 1)
+        a.errors.push(
+          path.basename(loc.file) +
+            ":" +
+            (loc.line + 1) +
+            " " +
+            item.code +
+            " " +
+            item.message,
+        );
+      if (
+        item.code === "unused-includes" &&
+        cfg().get("suppressUnusedIncludes", true)
+      )
+        continue;
+      if (
+        item.severity === 1 &&
+        (item.code === "fatal_too_many_errors" ||
+          (loc.file === g.root && item.code === "pp_file_not_found"))
+      )
+        a.valid = false;
       if (g.inline && loc.file === g.root && item.severity === 1)
         a.valid = false;
       const range = new v.Range(
@@ -86,15 +139,22 @@ export function activate(ctx: v.ExtensionContext) {
       d.code = item.code;
       byFile.get(loc.file)?.push(d);
     }
-    for (const [p, ds] of byFile)
-      diagnostics.set(original(p), a.valid ? ds : []);
+    a.state = a.valid ? "ready" : "blocked by parse error";
+    log(
+      "clangd response " +
+        a.version +
+        " | " +
+        a.state +
+        " | errors=" +
+        a.errors.length,
+    );
+    for (const [p, ds] of byFile) report(p, ds);
     sync();
   }
   function clear(a?: View) {
     if (!a) return;
     client?.close(a.uri);
-    for (const p of a.graph.reverse.keys())
-      if (route(a, p)) diagnostics.delete(original(p));
+    for (const p of a.graph.reverse.keys()) if (route(a, p)) report(p);
   }
   function reset() {
     clearTimeout(timer);
@@ -102,6 +162,7 @@ export function activate(ctx: v.ExtensionContext) {
     solver = library = undefined;
     client?.dispose();
     client = undefined;
+    reports.clear();
     diagnostics.clear();
     return sync();
   }
@@ -116,33 +177,69 @@ export function activate(ctx: v.ExtensionContext) {
         ". Use Start Analysis to retry.",
     );
   }
-  function build(root: string, inline?: string) {
+  function build(
+    root: string,
+    inline?: string,
+    restored?: Graph,
+    force = false,
+  ) {
     const prev = inline ? library : solver;
     const extra = cfg()
       .get<string[]>("fragmentDirs", [])
       .filter((x) => path.isAbsolute(x));
-    const graph = assemble(
-      root,
-      read,
-      inline ? [] : searchPaths(root, source(root), extra),
-      inline,
-      extra,
-    );
+    const graph =
+      restored ??
+      assemble(
+        root,
+        read,
+        inline ? [] : searchPaths(root, source(root), extra),
+        inline,
+        extra,
+        source(root),
+      );
+    // A separate server can open the real solver URI with overlaid text.
+    // This guarantees the exact compilation database entry, even with several solvers.
     const uri = pathToFileURL(
-      path.join(
-        path.dirname(root),
-        ".openfoam-vscode-" + process.pid + "-" + path.basename(root) + ".C",
-      ),
+      !inline
+        ? root
+        : path.join(
+            path.dirname(root),
+            ".openfoam-vscode-" +
+              process.pid +
+              "-" +
+              path.basename(root) +
+              ".C",
+          ),
     ).href;
+    // clangd may publish diagnostics only once per distinct text, even
+    // when the client sends multiple document versions. Do not invalidate
+    // the pending response when an editor closes or Start is repeated.
+    if (
+      prev?.uri === uri &&
+      graph.text === prev.graph.text &&
+      graph.origins.length === prev.graph.origins.length &&
+      graph.origins.every(
+        (o, i) =>
+          o.file === prev.graph.origins[i].file &&
+          o.line === prev.graph.origins[i].line,
+      )
+    ) {
+      if (!force) {
+        sync();
+        return;
+      }
+      client?.close(uri);
+    }
     if (prev && prev.uri !== uri) clear(prev);
     else if (prev)
       for (const p of prev.graph.reverse.keys())
-        if (!graph.reverse.has(p) && route(prev, p))
-          diagnostics.delete(original(p));
+        if (!graph.reverse.has(p) && route(prev, p)) report(p);
     const a = {
       graph,
       uri,
       version: ++version,
+      state: "waiting for clangd",
+      errors: [] as string[],
       valid: prev?.uri === uri && prev.valid,
     };
     if (inline) library = a;
@@ -152,20 +249,24 @@ export function activate(ctx: v.ExtensionContext) {
         cfg().get<string>("clangdPath"),
         v.workspace.getConfiguration("clangd").get<string>("path"),
       );
-      client = server(binary, root, publish, log, fail);
+      const flags = v.workspace
+        .getConfiguration("clangd")
+        .get<string[]>("arguments", [])
+        .filter((x) => x === "--query-driver=/usr/bin/g++*");
+      client = server(binary, root, publish, log, fail, flags);
     }
     client.update(uri, graph.text, a.version).catch(fail);
     sync();
   }
-  function refresh() {
+  function refresh(force = false) {
     clearTimeout(timer);
     timer = undefined;
     try {
-      if (solver) build(solver.graph.root);
+      if (solver) build(solver.graph.root, undefined, undefined, force);
       if (library) {
         const p = library.graph.inline!,
           h = parent(p, read);
-        if (h) build(h, p);
+        if (h) build(h, p, undefined, force);
         else {
           clear(library);
           library = undefined;
@@ -175,6 +276,57 @@ export function activate(ctx: v.ExtensionContext) {
     } catch (e) {
       fail(e);
     }
+  }
+  // A window may restore a header before its solver editor. Look at open
+  // tabs as well as loaded documents. Never guess between several solvers.
+  function recoverHeader(p: string, manual = false) {
+    if (
+      !p.endsWith(".H") ||
+      paused ||
+      (!manual && !cfg().get("autoStart", true))
+    )
+      return false;
+    if (solver?.graph.reverse.has(p)) {
+      sync();
+      return true;
+    }
+    if (solver && !manual) return false;
+    const roots = new Set<string>();
+    function add(uri: v.Uri) {
+      if (uri.scheme !== "file" || !uri.fsPath.endsWith(".C")) return;
+      const f = real(uri.fsPath);
+      if (
+        f.includes("/applications/solvers/") ||
+        fs.existsSync(path.join(path.dirname(f), "Make/files"))
+      )
+        roots.add(f);
+    }
+    for (const d of v.workspace.textDocuments) if (!d.isClosed) add(d.uri);
+    for (const group of v.window.tabGroups?.all ?? [])
+      for (const tab of group.tabs) {
+        if (tab.input instanceof v.TabInputText) add(tab.input.uri);
+      }
+    const candidates = [...roots].filter(
+      (f) => fs.existsSync(f) && /\bmain\s*\(/.test(read(f)),
+    );
+    if (candidates.length !== 1) return false;
+    const root = candidates[0],
+      src = source(root);
+    const extra = cfg()
+      .get<string[]>("fragmentDirs", [])
+      .filter((x) => path.isAbsolute(x));
+    const g = assemble(
+      root,
+      read,
+      searchPaths(root, src, extra),
+      undefined,
+      extra,
+      src,
+    );
+    if (!g.reverse.has(p)) return false;
+    build(root, undefined, g);
+    log("Restored solver from open tab: " + root);
+    return true;
   }
   function inspect(editor?: v.TextEditor, manual = false) {
     if (!editor || editor.document.uri.scheme !== "file" || paused) return;
@@ -207,6 +359,7 @@ export function activate(ctx: v.ExtensionContext) {
           return;
         }
       }
+      if (recoverHeader(p, manual)) return;
       if (manual)
         v.window.showInformationMessage(
           "Open a solver .C containing main() or a FooI.H included by Foo.H.",
@@ -265,6 +418,18 @@ export function activate(ctx: v.ExtensionContext) {
   }
   const cmd = (name: string, fn: () => unknown) =>
     v.commands.registerCommand("openfoam." + name, fn);
+  // LLVM already answers ordinary source and parent-header requests.
+  // The explicit command still works regardless of provider priority.
+  function delegate(doc: v.TextDocument) {
+    const p = file(doc),
+      a = lookup(p);
+    return (
+      !!a &&
+      !route(a, p) &&
+      !!v.extensions?.getExtension("llvm-vs-code-extensions.vscode-clangd")
+        ?.isActive
+    );
+  }
   const sel = { scheme: "file", pattern: "**/*.{C,H}" };
   ctx.subscriptions.push(
     out,
@@ -283,8 +448,44 @@ export function activate(ctx: v.ExtensionContext) {
       paused = true;
       return reset();
     }),
-    cmd("refresh", refresh),
-    cmd("status", () => {
+    cmd("refresh", () => refresh(true)),
+    cmd("status", async () => {
+      await sync();
+      const d = v.window.activeTextEditor?.document;
+      log(
+        "OpenFOAM C++ Context " +
+          (ctx.extension?.packageJSON.version ?? "development") +
+          " | isolateHeaders=" +
+          cfg().get("isolateHeaders", true),
+      );
+      if (d && d.uri.scheme === "file") {
+        const p = file(d),
+          a = lookup(p);
+        log(
+          "Active: " +
+            d.uri.fsPath +
+            " | language=" +
+            d.languageId +
+            " | mapped=" +
+            !!a +
+            " | ready=" +
+            !!a?.valid,
+        );
+        if (d.uri.fsPath !== p) log("Resolved: " + p);
+        if (modeErrors.has(d.uri.toString()))
+          log("Switch error: " + modeErrors.get(d.uri.toString()));
+        for (const diag of v.languages.getDiagnostics(d.uri))
+          log(
+            "Line " +
+              (diag.range.start.line + 1) +
+              " [" +
+              diag.source +
+              "] " +
+              diag.message,
+          );
+        if (!a && p.endsWith(".H"))
+          log("Select the solver .C and run OpenFOAM: Start Analysis.");
+      }
       log(
         "Analysis " +
           (paused ? "paused" : client ? "running" : "idle") +
@@ -300,7 +501,12 @@ export function activate(ctx: v.ExtensionContext) {
             a.version +
             " | diagnostics ready " +
             a.valid +
+            " | " +
+            a.state +
+            " | errors=" +
+            a.errors.length +
             "\n" +
+            (a.errors.length ? a.errors.slice(0, 4).join("\n") + "\n" : "") +
             [...a.graph.reverse.keys()].join("\n"),
         );
       out.show(true);
@@ -329,13 +535,34 @@ export function activate(ctx: v.ExtensionContext) {
     }),
     v.languages.registerDefinitionProvider(sel, {
       provideDefinition: (d, p) =>
-        query(d, p, "definition") as Promise<v.Location[] | undefined>,
+        delegate(d)
+          ? undefined
+          : (query(d, p, "definition") as Promise<v.Location[] | undefined>),
     }),
     v.languages.registerHoverProvider(sel, {
       provideHover: (d, p) =>
-        query(d, p, "hover") as Promise<v.Hover | undefined>,
+        delegate(d)
+          ? undefined
+          : (query(d, p, "hover") as Promise<v.Hover | undefined>),
     }),
     v.window.onDidChangeActiveTextEditor((e) => inspect(e)),
+    v.workspace.onDidOpenTextDocument((d) => {
+      if (
+        !solver &&
+        !paused &&
+        d.uri.scheme === "file" &&
+        d.uri.fsPath.endsWith(".C") &&
+        v.window.activeTextEditor?.document.uri.fsPath.endsWith(".H")
+      ) {
+        inspect(v.window.activeTextEditor);
+      }
+      if (d.uri.scheme === "file" && lookup(file(d))) {
+        const p = file(d),
+          r = reports.get(p);
+        if (r && r.uri.toString() !== d.uri.toString()) report(p, r.items);
+        sync();
+      }
+    }),
     v.workspace.onDidChangeTextDocument((e) => {
       if (
         e.document.uri.scheme === "file" &&
@@ -362,9 +589,24 @@ export function activate(ctx: v.ExtensionContext) {
       }, 80);
     }),
     v.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("openfoam")) {
+      if (
+        e.affectsConfiguration("openfoam") ||
+        e.affectsConfiguration("clangd.arguments") ||
+        e.affectsConfiguration("clangd.path")
+      ) {
+        const root = solver?.graph.root,
+          inline = library?.graph.inline;
         reset();
-        inspect(v.window.activeTextEditor);
+        try {
+          if (root) build(root);
+          if (inline) {
+            const h = parent(inline, read);
+            if (h) build(h, inline);
+          }
+          if (!root && !inline) inspect(v.window.activeTextEditor);
+        } catch (err) {
+          fail(err);
+        }
       }
     }),
   );
