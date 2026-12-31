@@ -16,7 +16,7 @@ jobs:
           set -euo pipefail
           repo=croquemadame/openfoam.vscode
           asset=openfoam-vscode-0.3.1.vsix
-          gh api "repos/$repo/contents/release/$asset?ref=$GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json' > "$asset"
+          gh api "repos/$repo/contents/release/$asset?ref=$GITHUB_SHA" -q '.content' | base64 --decode > "$asset"
           echo "583f7593be6820463269911d1b0c231e1caae0a8cfebaf2d72fbb992a0108722  $asset" | sha256sum -c -
           gh release create v0.3.1 "$asset" --repo "$repo" --target 14ef1b6af042c0c5f2ad1f98f25b051bc47810e7 \
             --title 'OpenFOAM C++ Context v0.3.1' \
